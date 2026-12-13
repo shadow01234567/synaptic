@@ -321,6 +321,18 @@ def _agent_row_html(icon, name, sub, status):
     )
 
 
+# Google Ads' own campaign goals (the "objective" step when creating a campaign).
+GOOGLE_CAMPAIGN_GOALS = {
+    "Sales": "Drive sales online, in an app, by phone or in store.",
+    "Leads": "Get customers to take action and submit their contact details.",
+    "Website traffic": "Get the right people to visit your website.",
+    "Product and brand consideration": "Encourage people to explore your products or services.",
+    "Brand awareness and reach": "Reach a broad audience and build awareness.",
+    "Local store visits and promotions": "Drive visits to local stores, including restaurants and dealerships.",
+    "No goal guidance": "Create a campaign without a goal's recommended settings.",
+}
+
+
 def _compose_description(name, website, description, city, goals, usp):
     # The real description leads -- keyword_agent extracts its seed keywords
     # from the front of this string, so generic connector text here would
@@ -435,7 +447,17 @@ with left_col:
             )
 
         st.markdown('<div class="f-label">Campaign goals</div>', unsafe_allow_html=True)
-        campaign_goals = st.text_input("Campaign goals", placeholder="e.g. Phone calls and lead forms", label_visibility="collapsed")
+        goal_choice = st.selectbox(
+            "Campaign goal",
+            list(GOOGLE_CAMPAIGN_GOALS),
+            index=None,
+            placeholder="Select a goal",
+            label_visibility="collapsed",
+        )
+        if goal_choice:
+            st.caption(GOOGLE_CAMPAIGN_GOALS[goal_choice])
+        # Goal label plus Google's own description, so the other agents know what it means.
+        campaign_goals = f"{goal_choice} -- {GOOGLE_CAMPAIGN_GOALS[goal_choice]}" if goal_choice else ""
 
         st.markdown('<div class="f-label">Why better than competitors?</div>', unsafe_allow_html=True)
         usp = st.text_input("USP", placeholder="e.g. Same-day service, certified technicians", label_visibility="collapsed")
