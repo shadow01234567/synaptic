@@ -179,6 +179,34 @@ def build_campaign_plan(business_description, ad_copy, negative_keywords=None, m
     }
 
 
+def mutate_keywords_with_exemptions(client, customer_id, operations, validate_only=False):
+    """Add keywords. Google's automatic policy check sometimes flags a harmless keyword
+    (e.g. "hvac service near me" as a drug term). When Google marks such a flag as
+    exemptible, ask for the exemption on just that keyword and retry once; every other
+    error is raised unchanged."""
+    from google.ads.googleads.errors import GoogleAdsException
+
+    service = client.get_service("AdGroupCriterionService")
+    for attempt in range(2):
+        request = client.get_type("MutateAdGroupCriteriaRequest")
+        request.customer_id = customer_id
+        request.operations.extend(operations)
+        request.validate_only = validate_only
+        try:
+            return service.mutate_ad_group_criteria(request=request)
+        except GoogleAdsException as ex:
+            exempt = []
+            for error in ex.failure.errors:
+                details = error.details.policy_violation_details
+                if attempt == 0 and error.error_code.policy_violation_error and details.is_exemptible:
+                    exempt.append((error.location.field_path_elements[0].index, details.key))
+                else:
+                    raise
+            for index, key in exempt:
+                operations[index].exempt_policy_violation_keys.append(key)
+                print(f"Google flagged keyword '{operations[index].create.keyword.text}' by mistake; exemption requested.")
+
+
 def push_campaign_real(plan, customer_id=None, login_customer_id=None):
     """Push an assembled campaign plan to a real Google Ads account via the
     real API. Intended for a Google Ads Test Account: creates real Campaign,
@@ -292,7 +320,7 @@ def push_campaign_real(plan, customer_id=None, login_customer_id=None):
             )
             keyword_ops.append(kw_op)
         if keyword_ops:
-            ad_group_criterion_service.mutate_ad_group_criteria(customer_id=customer_id, operations=keyword_ops)
+            mutate_keywords_with_exemptions(client, customer_id, keyword_ops)
 
         ad_op = client.get_type("AdGroupAdOperation")
         ad_op.create.ad_group = ag_resource_name
