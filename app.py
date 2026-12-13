@@ -321,6 +321,8 @@ def _agent_row_html(icon, name, sub, status):
     )
 
 
+OTHER_ANSWER = "Other (write your own)"
+
 # Google Ads' own campaign goals (the "objective" step when creating a campaign).
 GOOGLE_CAMPAIGN_GOALS = {
     "Sales": "Drive sales online, in an app, by phone or in store.",
@@ -484,6 +486,8 @@ with left_col:
                         st.session_state["site_analysis"] = {
                             "key": analysis_key,
                             "summary": summary,
+                            "id": time.time(),
+                            "review": intake_agent.review_business(summary, locations, campaign_goals, usp),
                             **intake_agent.recommend_budgets(summary, locations),
                         }
                     else:
@@ -496,7 +500,30 @@ with left_col:
             st.info("Website or locations changed -- analyze again to refresh the budget.")
 
         monthly_budget = 0
+        clarifications = {}
+        unanswered_questions = 0
         if analysis:
+            review = analysis.get("review") or {}
+            if review.get("understood"):
+                st.markdown('<div class="f-label">What Claude understood</div>', unsafe_allow_html=True)
+                st.caption(review["understood"])
+            for i, q in enumerate(review.get("questions", [])):
+                st.markdown(f'<div class="f-label">{esc(q["question"])}</div>', unsafe_allow_html=True)
+                answer = st.selectbox(
+                    q["question"], [*q["options"], OTHER_ANSWER], index=None, placeholder="Select an answer",
+                    key=f"clarify_{analysis['id']}_{i}", label_visibility="collapsed",
+                )
+                if answer == OTHER_ANSWER:
+                    typed = st.text_input(
+                        "Your answer", placeholder="Type your answer here", max_chars=200,
+                        key=f"clarify_other_{analysis['id']}_{i}", label_visibility="collapsed",
+                    )
+                    answer = " ".join(typed.split())
+                if answer:
+                    clarifications[q["question"]] = answer
+                else:
+                    unanswered_questions += 1
+
             st.caption(f"Recommended for: {analysis['niche']}")
             options = analysis["options"]
             choice = st.radio(
@@ -559,6 +586,8 @@ if run_clicked:
         missing.append("why you are better than competitors")
     if not monthly_budget:
         missing.append("a budget (click 'Analyze website & recommend budget')")
+    if unanswered_questions:
+        missing.append("answers to Claude's questions")
 
     if missing:
         st.error("Please add " + ", ".join(missing) + " before running.")
@@ -574,6 +603,9 @@ if run_clicked:
             composed_description = _compose_description(
                 "", website_url, business_description, location_text, campaign_goals, usp
             )
+            if clarifications:
+                details = " ".join(f"{q} {a}." for q, a in clarifications.items())
+                composed_description = f"{composed_description} Extra details from the owner: {details}"
             intake_agent.save_profile(
                 site_summary,
                 {
@@ -583,6 +615,7 @@ if run_clicked:
                     "differentiation": usp,
                 },
                 website_url.strip(),
+                clarifications,
             )
 
             set_row(0, "running", "Checking description...")

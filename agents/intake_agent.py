@@ -166,6 +166,54 @@ def recommend_budgets(site_summary, locations):
         return fallback
 
 
+REVIEW_PROMPT_TEMPLATE = """You are preparing a Google Ads Search campaign for a business.
+
+Website summary: {summary}
+Target locations: {locations}
+Campaign goal: {goal}
+Why it is better than competitors: {usp}
+
+1. Write "understood": two short plain sentences saying what this business does and who it serves, so the owner can confirm we got it right.
+2. Ask up to {max_questions} clarifying questions, ONLY about things that are unclear AND would change the keywords, ads or targeting (for example: home visits or shop only, services offered, who the customers are). Do not ask about anything already answered above. If nothing important is unclear, return an empty list.
+Each question needs 2 to 4 short answer options. The owner picks one, so do not include "Other" or "Not sure".
+
+Respond with ONLY valid JSON in this exact shape, no other text:
+{{"understood": "...", "questions": [{{"question": "...", "options": ["...", "..."]}}]}}
+"""
+
+MAX_REVIEW_QUESTIONS = 3
+
+
+def review_business(site_summary, locations, goal="", usp=""):
+    """Claude's check of what we know about the business. Returns
+    {"understood": str, "questions": [{"question", "options"}]}; never raises,
+    and returns no questions if the AI step fails so the form is never blocked by it."""
+    empty = {"understood": "", "questions": []}
+    try:
+        client = require_api_key()
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=700,
+            messages=[{"role": "user", "content": REVIEW_PROMPT_TEMPLATE.format(
+                summary=site_summary,
+                locations=", ".join(locations) or "not given",
+                goal=goal or "not chosen yet",
+                usp=usp or "not given",
+                max_questions=MAX_REVIEW_QUESTIONS,
+            )}],
+        )
+        text_block = next(b for b in response.content if b.type == "text")
+        data = parse_claude_json(text_block)
+        questions = []
+        for q in data.get("questions", [])[:MAX_REVIEW_QUESTIONS]:
+            options = [str(o) for o in q.get("options", []) if str(o).strip()][:4]
+            if str(q.get("question", "")).strip() and len(options) >= 2:
+                questions.append({"question": str(q["question"]).strip(), "options": options})
+        return {"understood": str(data.get("understood") or "").strip(), "questions": questions}
+    except (*AGENT_FAILURE_EXCEPTIONS, StopIteration, KeyError, TypeError, AttributeError):
+        return empty
+
+
 def analyze_description(description):
     """Ask Claude which intake details the owner's description already contains.
     Returns a dict with the profile keys (None where unknown), or None on failure
@@ -211,7 +259,7 @@ def ask_questions(known=None):
     return answers
 
 
-def save_profile(description, answers, website_url=None):
+def save_profile(description, answers, website_url=None, clarifications=None):
     """Write the structured intake details to output/business_profile.json."""
     profile = {
         "description": description.strip(),
@@ -222,6 +270,7 @@ def save_profile(description, answers, website_url=None):
         "monthly_budget_pkr": parse_budget(str(answers.get("budget") or "")),
         "goal": answers.get("goal") or None,
         "differentiation": answers.get("differentiation") or None,
+        "clarifications": clarifications or {},
     }
     os.makedirs("output", exist_ok=True)
     with open(PROFILE_PATH, "w", encoding="utf-8") as f:
@@ -230,7 +279,37 @@ def save_profile(description, answers, website_url=None):
 
 
 
-def build_business_description(description, answers, website_summary):
+OTHER_ANSWER = "Other (write your own)"
+
+
+def ask_review_questions(review):
+    """Terminal version of the dashboard's 'Claude checks' step: show what Claude
+    understood, then ask each question as a numbered list with a write-your-own option."""
+    if review.get("understood"):
+        print()
+        print(f"What I understood: {review['understood']}")
+    answers = {}
+    for q in review.get("questions", []):
+        options = [*q["options"], OTHER_ANSWER]
+        print()
+        print(q["question"])
+        for n, option in enumerate(options, start=1):
+            print(f"  {n}. {option}")
+        while True:
+            choice = input(f"  Pick 1-{len(options)}: ").strip()
+            if not (choice.isdigit() and 1 <= int(choice) <= len(options)):
+                continue
+            picked = options[int(choice) - 1]
+            if picked == OTHER_ANSWER:
+                picked = " ".join(input("  Your answer: ").split())[:200]
+                if not picked:
+                    continue
+            answers[q["question"]] = picked
+            break
+    return answers
+
+
+def build_business_description(description, answers, website_summary, clarifications=None):
     parts = [description.strip()]
 
     labeled = [
@@ -247,6 +326,10 @@ def build_business_description(description, answers, website_summary):
 
     if website_summary:
         parts.append(f"Website summary:\n{website_summary}")
+
+    if clarifications:
+        lines = [f"- {q} {a}" for q, a in clarifications.items()]
+        parts.append("Extra details from the owner:\n" + "\n".join(lines))
 
     return "\n\n".join(parts)
 
@@ -271,9 +354,13 @@ def collect_business_context():
             known["budget"] = str(profile["budget_pkr"])
 
     answers = ask_questions(known)
-    save_profile(description, answers, website_url)
 
-    return build_business_description(description, answers, website_summary)
+    clarifications = {}
+    if website_summary:
+        clarifications = ask_review_questions(review_business(website_summary, [answers.get("geography") or ""], "", answers.get("differentiation") or ""))
+    save_profile(description, answers, website_url, clarifications)
+
+    return build_business_description(description, answers, website_summary, clarifications)
 
 
 if __name__ == "__main__":
