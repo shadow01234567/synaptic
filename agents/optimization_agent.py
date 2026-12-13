@@ -31,7 +31,9 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agents._shared import AGENT_FAILURE_EXCEPTIONS, load_google_ads_client, parse_claude_json, require_api_key
+from agents._shared import (
+    AGENT_FAILURE_EXCEPTIONS, load_google_ads_client, negative_blocks_keyword, parse_claude_json, require_api_key,
+)
 from agents.keyword_agent import INFORMATIONAL_PATTERN, SEED_MODEL, _dedupe_key
 
 OUTPUT_PATH = os.path.join("output", "optimization_suggestions.json")
@@ -152,7 +154,7 @@ def build_suggestions(keyword_rows, term_rows, business_description=None):
             suggestions.append({
                 "action": "ADD_KEYWORD",
                 "target": r["term"],
-                "match_type": "EXACT" if converts else "PHRASE",
+                "match_type": "PHRASE",
                 "ad_group": r["ad_group"],
                 "why": (f"Real searchers typed this, it got {r['clicks']} clicks"
                         + (f" and {r['conversions']} conversions" if converts else "")
@@ -167,6 +169,9 @@ def build_suggestions(keyword_rows, term_rows, business_description=None):
         ]
         fitting = _fits_business(business_description, {r["term"] for r in wasteful})
         for r in wasteful:
+            blocked = next((k["keyword"] for k in keyword_rows if negative_blocks_keyword(r["term"], "PHRASE", k["keyword"])), None)
+            if blocked:
+                continue   # never block a search that one of our keywords is meant to catch
             if r["term"] not in fitting:
                 suggestions.append({
                     "action": "ADD_NEGATIVE",
@@ -213,7 +218,7 @@ def add_keywords(client, customer_id, additions, confirm=False):
         op.create.ad_group = a["ad_group"]
         op.create.status = client.enums.AdGroupCriterionStatusEnum.ENABLED
         op.create.keyword.text = a["target"]
-        op.create.keyword.match_type = getattr(client.enums.KeywordMatchTypeEnum, a.get("match_type", "PHRASE"))
+        op.create.keyword.match_type = client.enums.KeywordMatchTypeEnum.PHRASE   # keywords are always Phrase match
         ops.append(op)
     if not ops:
         return []

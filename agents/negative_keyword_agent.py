@@ -20,7 +20,9 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agents._shared import AGENT_FAILURE_EXCEPTIONS, load_json, parse_claude_json, require_api_key
+from agents._shared import (
+    AGENT_FAILURE_EXCEPTIONS, filter_conflicting_negatives, load_json, parse_claude_json, require_api_key,
+)
 
 KEYWORDS_INPUT_PATH = os.path.join("output", "keywords.json")
 OUTPUT_PATH = os.path.join("output", "negative_keywords.json")
@@ -38,13 +40,15 @@ Negative keywords tell Google NOT to show our ad for certain searches, to avoid 
 
 For each negative keyword, include a suggested match type (EXACT, PHRASE, or BROAD) and a short one-sentence reason it should be excluded.
 
+NEVER suggest a negative that contains the words of any target keyword above, or that could stop those keywords from showing -- the ad must still appear for every target keyword. Prefer EXACT match when in doubt.
+
 Respond with ONLY valid JSON in this exact shape, no other text:
 {{"negative_keywords": [{{"keyword": "...", "match_type": "...", "reason": "..."}}]}}
 """
 
 
 def build_prompt(business_description, keywords):
-    keyword_list = ", ".join(k["keyword"] for k in keywords[:15])
+    keyword_list = ", ".join(k["keyword"] for k in keywords)
     return PROMPT_TEMPLATE.format(
         business_description=business_description,
         keyword_list=keyword_list or "none available -- base this on the business description alone",
@@ -66,7 +70,13 @@ def generate_negative_keywords(business_description, keywords):
     text_block = next(b for b in response.content if b.type == "text")
     data = parse_claude_json(text_block)
 
-    return data.get("negative_keywords", [])
+    negatives = data.get("negative_keywords", [])
+    # Hard safety rule, applied in code whatever the AI wrote: a negative that could block
+    # any current keyword is never kept.
+    safe, dropped = filter_conflicting_negatives(negatives, [k["keyword"] for k in keywords])
+    for neg, blocked in dropped:
+        print(f"Dropped negative '{neg.get('keyword')}' -- it could block your keyword '{blocked}'.")
+    return safe
 
 
 def run(business_description):

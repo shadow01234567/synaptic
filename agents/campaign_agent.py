@@ -31,7 +31,7 @@ from google.ads.googleads.client import GoogleAdsClient
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agents._shared import STOPWORDS, hash_range, load_json, resolve_geo_constants
+from agents._shared import STOPWORDS, filter_conflicting_negatives, hash_range, load_json, resolve_geo_constants
 
 AD_COPY_INPUT_PATH = os.path.join("output", "ad_copy.json")
 NEGATIVE_KEYWORDS_INPUT_PATH = os.path.join("output", "negative_keywords.json")
@@ -55,8 +55,11 @@ def extract_business_name(business_description, max_words=3):
     return " ".join(w.title() for w in significant[:max_words]) or "Business"
 
 
+KEYWORD_MATCH_TYPE = "PHRASE"   # every campaign keyword is Phrase match -- never Exact or Broad
+
+
 def assign_match_type(keyword):
-    return ["EXACT", "PHRASE", "BROAD"][hash_range(keyword, 0, 2)]
+    return KEYWORD_MATCH_TYPE
 
 
 GEOCODE_URL = "https://nominatim.openstreetmap.org/search"
@@ -152,6 +155,13 @@ def build_campaign_plan(business_description, ad_copy, negative_keywords=None, m
             },
         })
 
+    # Final safety net: the keywords that will really run are the ad groups' keywords,
+    # so no negative may block any of them.
+    live_keywords = [kw["keyword"] for group in ad_groups for kw in group["keywords"]]
+    negative_keywords, dropped = filter_conflicting_negatives(negative_keywords or [], live_keywords)
+    for neg, blocked in dropped:
+        print(f"Dropped negative '{neg.get('keyword')}' -- it could block your keyword '{blocked}'.")
+
     return {
         "campaign_name": f"{business_name} - Search Campaign",
         "status": DEFAULT_STATUS,
@@ -163,7 +173,8 @@ def build_campaign_plan(business_description, ad_copy, negative_keywords=None, m
         "targeting": targeting or {"mode": "cities", "locations": [], "radius_km": None},
         "target_language": TARGET_LANGUAGE,
         "website_url": (website_url or "").strip(),
-        "negative_keywords": negative_keywords or [],
+        "negative_keywords": negative_keywords,
+        "dropped_negatives": [{"negative": n.get("keyword"), "would_block": b} for n, b in dropped],
         "ad_groups": ad_groups,
     }
 
@@ -273,7 +284,7 @@ def push_campaign_real(plan, customer_id=None):
             kw_op.create.status = client.enums.AdGroupCriterionStatusEnum.ENABLED
             kw_op.create.keyword.text = kw["keyword"]
             kw_op.create.keyword.match_type = getattr(
-                client.enums.KeywordMatchTypeEnum, kw["match_type"], client.enums.KeywordMatchTypeEnum.BROAD
+                client.enums.KeywordMatchTypeEnum, KEYWORD_MATCH_TYPE, client.enums.KeywordMatchTypeEnum.PHRASE
             )
             keyword_ops.append(kw_op)
         if keyword_ops:

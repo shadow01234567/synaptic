@@ -129,3 +129,43 @@ def load_google_ads_client(yaml_path="google-ads.yaml"):
         )
     config["use_proto_plus"] = True
     return GoogleAdsClient.load_from_dict(config)
+
+
+def _search_tokens(text):
+    """Lowercase words with a trailing plural 's' removed, so 'plumbers' matches 'plumber'."""
+    return [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9']+", text.lower())]
+
+
+def negative_blocks_keyword(negative, match_type, keyword):
+    """True when this negative keyword could stop ads showing for this keyword's searches.
+    Deliberately strict -- it errs toward 'blocks' so a good keyword is never put at risk:
+    BROAD blocks any search containing all of its words (in any order), PHRASE blocks its
+    words in order, EXACT blocks only the identical search."""
+    neg, kw = _search_tokens(negative), _search_tokens(keyword)
+    if not neg or not kw:
+        return False
+    match_type = (match_type or "BROAD").upper()
+    if match_type == "EXACT":
+        return neg == kw
+    # PHRASE and BROAD are both treated as "all the negative's words appear in the keyword"
+    # (the stricter of the two for PHRASE), since word order can't be trusted in ad matching.
+    return set(neg) <= set(kw)
+
+
+def filter_conflicting_negatives(negatives, keywords):
+    """Drop every negative keyword that could block a current keyword, plus duplicates.
+    `negatives` are dicts with "keyword" and optional "match_type"; `keywords` are plain
+    strings. Returns (safe_negatives, dropped) where dropped is [(negative, blocked_keyword)]."""
+    safe, dropped, seen = [], [], set()
+    for neg in negatives:
+        text = str(neg.get("keyword", "")).strip()
+        key = (" ".join(_search_tokens(text)), (neg.get("match_type") or "BROAD").upper())
+        if not text or key in seen:
+            continue
+        seen.add(key)
+        blocked = next((k for k in keywords if negative_blocks_keyword(text, neg.get("match_type"), k)), None)
+        if blocked:
+            dropped.append((neg, blocked))
+        else:
+            safe.append(neg)
+    return safe, dropped
