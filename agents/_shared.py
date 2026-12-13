@@ -132,6 +132,26 @@ def load_google_ads_client(yaml_path="google-ads.yaml"):
     return GoogleAdsClient.load_from_dict(config)
 
 
+def client_for_customer(customer_id, yaml_path="google-ads.yaml"):
+    """Google Ads client that can reach customer_id. Real and test accounts sit under
+    different manager accounts, so try the configured manager first and then every other
+    account the login can see, keeping the first one that works."""
+    client = load_google_ads_client(yaml_path)
+    customer_id = str(customer_id).replace("-", "")
+    candidates = [client.login_customer_id]
+    for name in client.get_service("CustomerService").list_accessible_customers().resource_names:
+        candidates.append(name.split("/")[-1])
+    last_error = None
+    for login in dict.fromkeys(c for c in candidates if c):
+        client.login_customer_id = login
+        try:   # a fresh service each time: the login header is fixed when a service is created
+            list(client.get_service("GoogleAdsService").search(customer_id=customer_id, query="SELECT customer.id FROM customer"))
+            return client
+        except Exception as ex:   # wrong manager for this account -> try the next one
+            last_error = ex
+    raise RuntimeError(f"Cannot reach Google Ads account {customer_id} with this login. Is it linked to your manager account?") from last_error
+
+
 def _search_tokens(text):
     """Lowercase words with a trailing plural 's' removed, so 'plumbers' matches 'plumber'."""
     return [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9']+", text.lower())]

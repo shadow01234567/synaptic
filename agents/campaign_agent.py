@@ -31,7 +31,7 @@ from google.ads.googleads.client import GoogleAdsClient
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agents._shared import STOPWORDS, filter_conflicting_negatives, hash_range, load_json, resolve_geo_constants
+from agents._shared import STOPWORDS, client_for_customer, load_google_ads_client, filter_conflicting_negatives, hash_range, load_json, resolve_geo_constants
 
 AD_COPY_INPUT_PATH = os.path.join("output", "ad_copy.json")
 NEGATIVE_KEYWORDS_INPUT_PATH = os.path.join("output", "negative_keywords.json")
@@ -179,7 +179,7 @@ def build_campaign_plan(business_description, ad_copy, negative_keywords=None, m
     }
 
 
-def push_campaign_real(plan, customer_id=None):
+def push_campaign_real(plan, customer_id=None, login_customer_id=None):
     """Push an assembled campaign plan to a real Google Ads account via the
     real API. Intended for a Google Ads Test Account: creates real Campaign,
     Ad Group, Keyword, and Ad objects, but nothing serves to real users and
@@ -208,7 +208,11 @@ def push_campaign_real(plan, customer_id=None):
     if not final_url.startswith("http"):
         final_url = f"https://{final_url}"
 
-    client = GoogleAdsClient.load_from_storage(GOOGLE_ADS_YAML_PATH)
+    if login_customer_id:   # the manager account that owns customer_id (differs for real vs test accounts)
+        client = load_google_ads_client(GOOGLE_ADS_YAML_PATH)
+        client.login_customer_id = str(login_customer_id).replace("-", "")
+    else:
+        client = client_for_customer(customer_id, GOOGLE_ADS_YAML_PATH)
     created = {"budget": None, "campaign": None, "ad_groups": []}
 
     # 1. Campaign budget -- one shared daily budget for the whole campaign.
