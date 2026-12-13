@@ -20,7 +20,9 @@ from agents._shared import parse_claude_json
 
 MODEL = "claude-haiku-4-5"
 
-PROMPT_TEMPLATE = """Does the following text look like a genuine business description -- something a real business owner would write to describe what their business does (product/service, and ideally who it's for or where it operates)?
+PROMPT_TEMPLATE = """Does the following text describe a genuine, real business -- what it sells or does, and ideally who it serves or where it operates?
+
+The text may be written by the owner ("we sell...") OR be a neutral third-person summary of a business, for example one written from its website ("they sell...", "the company offers..."). Both are fine. Only answer false for nonsense, random characters, jokes, empty or meaningless text, or text that is not about a business at all.
 
 Text: "{business_description}"
 
