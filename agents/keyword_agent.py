@@ -22,6 +22,7 @@ import statistics
 import sys
 
 from google.ads.googleads.errors import GoogleAdsException
+from google.auth.exceptions import GoogleAuthError
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -108,14 +109,15 @@ def fetch_keyword_ideas_google_ads(seed_keywords, location_names=None):
     request = client.get_type("GenerateKeywordIdeasRequest")
     request.customer_id = customer_id
     request.language = LANGUAGE_CONSTANT
-    # Use the owner's own cities when Google can match them; otherwise all of Pakistan.
+    # Use the owner's own cities when Google can match them; otherwise worldwide.
     geo_constants = []
     if location_names:
         try:
             geo_constants = resolve_geo_constants(client, location_names)
         except GoogleAdsException as ex:
-            print(f"Could not match locations, using all of Pakistan: {ex}")
-    request.geo_target_constants = geo_constants or [GEO_TARGET_CONSTANT]
+            print(f"Could not match locations, searching worldwide: {ex}")
+    if geo_constants:   # no locations -> leave unset so Keyword Planner covers all countries
+        request.geo_target_constants = geo_constants
     request.include_adult_keywords = False
     request.keyword_plan_network = (
         client.enums.KeywordPlanNetworkEnum.GOOGLE_SEARCH
@@ -271,7 +273,7 @@ def typical_cpc_pkr(business_description, location_names=None):
     try:
         seeds = generate_seed_keywords_with_claude(business_description) or extract_seed_keywords(business_description)
         ideas = fetch_keyword_ideas_google_ads(seeds, location_names)
-    except (*AGENT_FAILURE_EXCEPTIONS, GoogleAdsException):
+    except (*AGENT_FAILURE_EXCEPTIONS, GoogleAdsException, GoogleAuthError):
         return {"cpc": None, "samples": 0}
     ideas = drop_informational(ideas)
     prices = [(i["cpc_low_pkr"] + i["cpc_high_pkr"]) / 2 for i in ideas if i.get("cpc_high_pkr")]
@@ -296,8 +298,8 @@ def run(business_description, targeting=None, monthly_budget=None):
 
     try:
         ideas = fetch_keyword_ideas_google_ads(seeds, location_names)
-    except GoogleAdsException as ex:
-        print(f"Google Ads API error: {ex}")
+    except (GoogleAdsException, GoogleAuthError) as ex:
+        print(f"Google Ads API error: {type(ex).__name__}")
         ideas = []
     except RuntimeError as ex:
         # Keyword Planner is the only keyword source, so surface a missing setup clearly --

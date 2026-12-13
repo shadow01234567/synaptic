@@ -76,7 +76,7 @@ def describe_agent_error(e):
     return str(e)
 
 
-def match_geo_targets(client, names, country_code="PK"):
+def match_geo_targets(client, names, country_code=None):
     """Match place names to Google Ads geo targets. Returns {lowercase name: (resource_name,
     canonical_name)} with one best match per name (preferring an actual City over districts
     and neighbourhoods). Names Google can't match are absent from the result."""
@@ -85,7 +85,8 @@ def match_geo_targets(client, names, country_code="PK"):
     service = client.get_service("GeoTargetConstantService")
     request = client.get_type("SuggestGeoTargetConstantsRequest")
     request.locale = "en"
-    request.country_code = country_code
+    if country_code:   # optional: leave unset to match places anywhere in the world
+        request.country_code = country_code
     request.location_names.names.extend(names)
     best = {}
     for suggestion in service.suggest_geo_target_constants(request=request).geo_target_constant_suggestions:
@@ -97,7 +98,7 @@ def match_geo_targets(client, names, country_code="PK"):
     return {k: (resource, canonical) for k, (resource, canonical, _) in best.items()}
 
 
-def resolve_geo_constants(client, names, country_code="PK"):
+def resolve_geo_constants(client, names, country_code=None):
     """Google Ads geo target constants (resource names) for place names; may be empty."""
     return [resource for resource, _ in match_geo_targets(client, names, country_code).values()]
 
@@ -120,7 +121,7 @@ def load_google_ads_client(yaml_path="google-ads.yaml"):
     if os.path.exists(yaml_path):
         return GoogleAdsClient.load_from_storage(yaml_path)
 
-    config = {key: os.environ.get(env) for key, env in GOOGLE_ADS_ENV_KEYS.items()}
+    config = {key: (os.environ.get(env) or "").strip().strip('"\'') for key, env in GOOGLE_ADS_ENV_KEYS.items()}
     missing = [GOOGLE_ADS_ENV_KEYS[k] for k, v in config.items() if not v]
     if missing:
         raise RuntimeError(

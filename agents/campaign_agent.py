@@ -77,10 +77,10 @@ def describe_targeting(targeting):
 
 
 def lookup_place(name):
-    """Look a place up in Pakistan on OpenStreetMap's free search. Returns
+    """Look a place up (anywhere in the world) on OpenStreetMap's free search. Returns
     {"lat", "lon", "name"} (name in English) or None if it can't be found."""
     query = urllib.parse.urlencode(
-        {"q": name, "format": "json", "limit": 1, "countrycodes": "pk", "accept-language": "en"}
+        {"q": name, "format": "json", "limit": 1, "accept-language": "en"}
     )
     request = urllib.request.Request(f"{GEOCODE_URL}?{query}", headers={"User-Agent": "SynapticAds/1.0"})
     with urllib.request.urlopen(request, timeout=15) as response:
