@@ -1,25 +1,18 @@
 """
 Keyword Agent (Phase 2)
 
-Takes a plain-text business description, derives candidate seed keywords
-from it, and pulls real keyword data from one of two genuine sources:
+Takes the business description (plus the owner's target locations and budget),
+has Claude write the search phrases a real customer would type, and pulls real
+keyword data for them from Google Ads Keyword Planner (GenerateKeywordIdeas):
+real average monthly searches, competition level and top-of-page click prices
+for the owner's own locations.
 
-- Google Trends (via pytrends) -- the default. Needs no Google Ads access
-  at all. Returns real *relative search interest* (0-100, scaled to the
-  peak within the chosen timeframe/region) and real related queries Google
-  actually associates with the seeds. This is NOT the same thing as Keyword
-  Planner's average-monthly-search-volume count -- it's a different, but
-  genuinely real, signal.
-- Google Ads Keyword Planner (GenerateKeywordIdeas) -- real absolute
-  average monthly search volume + competition level, but requires Basic
-  Access on the developer token (still pending as of this writing).
+Only high-intent, conversion-focused keywords are kept: informational and
+job-seeker searches are dropped, near-copies are merged, keywords that do not
+fit the business are removed by Claude, and keywords whose click price is too
+high for the daily budget are dropped.
 
 No fabricated/hashed data is generated anywhere in this file.
-
-pytrends is an unofficial, reverse-engineered Google Trends client (Google
-publishes no official public API for Trends). It needs no API key, but
-Google does rate-limit/block aggressive use, so failures are handled
-gracefully rather than crashing the pipeline.
 """
 
 import json
@@ -27,32 +20,29 @@ import os
 import re
 import sys
 
-from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
-from pytrends.request import TrendReq
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agents._shared import AGENT_FAILURE_EXCEPTIONS, STOPWORDS, parse_claude_json, require_api_key
+from agents._shared import (
+    AGENT_FAILURE_EXCEPTIONS, STOPWORDS, load_google_ads_client, parse_claude_json, require_api_key,
+    resolve_geo_constants,
+)
 
 GOOGLE_ADS_YAML_PATH = "google-ads.yaml"
 LANGUAGE_CONSTANT = "languageConstants/1000"       # English
 GEO_TARGET_CONSTANT = "geoTargetConstants/2586"    # Pakistan (Google Ads)
-TRENDS_GEO = "PK"                                  # Pakistan (Google Trends)
-TRENDS_TIMEFRAME = "today 12-m"
 OUTPUT_PATH = os.path.join("output", "keywords.json")
 MAX_RESULTS = 30
-MAX_TRENDS_SEEDS = 5   # Google Trends allows at most 5 terms per comparison
 SEED_MODEL = "claude-haiku-4-5"
+COMMERCIAL_BOOST = 1.5
+MIN_DAILY_CLICKS = 4        # a keyword must let the daily budget buy at least this many clicks
+MIN_KEPT_AFTER_FILTER = 5   # never filter down to fewer keywords than this
+RELEVANCE_CANDIDATES = 60
 NUM_AI_SEEDS = 8
 
-SOURCE_LABELS = {
-    "google_ads": "Keyword Planner",
-    "google_trends_seed": "Trends (seed)",
-    "google_trends_related_top": "Trends (related)",
-    "google_trends_related_rising": "Trends (rising)",
-}
+SOURCE_LABELS = {"google_ads": "Keyword Planner"}
 
 
 def describe_source(source):
@@ -62,10 +52,13 @@ def describe_source(source):
 def keyword_score(idea):
     """Rank/sort value for a keyword idea, regardless of which real source produced it."""
     if idea.get("avg_monthly_searches") is not None:
-        return idea["avg_monthly_searches"]
+        # Advertisers paying for a keyword is a real sign buyers search it, so keywords
+        # with a Google click price rank above equally-popular ones without one.
+        boost = COMMERCIAL_BOOST if idea.get("cpc_high_pkr") else 1
+        return idea["avg_monthly_searches"] * boost
     if idea.get("relative_interest") is not None:
         return idea["relative_interest"]
-    return idea.get("rising_percent") or 0
+    return 0
 
 
 def extract_seed_keywords(business_description, max_seeds=15):
@@ -98,11 +91,11 @@ def extract_seed_keywords(business_description, max_seeds=15):
 
 
 # ---------------------------------------------------------------------------
-# Real mode: Google Ads Keyword Planner (requires Basic Access)
+# Google Ads Keyword Planner (requires Basic Access)
 # ---------------------------------------------------------------------------
 
-def fetch_keyword_ideas_google_ads(seed_keywords):
-    client = GoogleAdsClient.load_from_storage(GOOGLE_ADS_YAML_PATH)
+def fetch_keyword_ideas_google_ads(seed_keywords, location_names=None):
+    client = load_google_ads_client(GOOGLE_ADS_YAML_PATH)
     customer_id = client.login_customer_id
 
     keyword_plan_idea_service = client.get_service("KeywordPlanIdeaService")
@@ -111,7 +104,14 @@ def fetch_keyword_ideas_google_ads(seed_keywords):
     request = client.get_type("GenerateKeywordIdeasRequest")
     request.customer_id = customer_id
     request.language = LANGUAGE_CONSTANT
-    request.geo_target_constants = [GEO_TARGET_CONSTANT]
+    # Use the owner's own cities when Google can match them; otherwise all of Pakistan.
+    geo_constants = []
+    if location_names:
+        try:
+            geo_constants = resolve_geo_constants(client, location_names)
+        except GoogleAdsException as ex:
+            print(f"Could not match locations, using all of Pakistan: {ex}")
+    request.geo_target_constants = geo_constants or [GEO_TARGET_CONSTANT]
     request.include_adult_keywords = False
     request.keyword_plan_network = (
         client.enums.KeywordPlanNetworkEnum.GOOGLE_SEARCH
@@ -130,58 +130,11 @@ def fetch_keyword_ideas_google_ads(seed_keywords):
                 competition_enum(metrics.competition).name if metrics else None
             ),
             "relative_interest": None,
+            # Typical top-of-page click price, in the account's currency (PKR); 0 = Google has no data.
+            "cpc_low_pkr": round(metrics.low_top_of_page_bid_micros / 1_000_000, 1) if metrics else 0,
+            "cpc_high_pkr": round(metrics.high_top_of_page_bid_micros / 1_000_000, 1) if metrics else 0,
             "source": "google_ads",
         })
-    return ideas
-
-
-# ---------------------------------------------------------------------------
-# Default mode: Google Trends (no Google Ads access needed)
-# ---------------------------------------------------------------------------
-
-def fetch_keyword_ideas_google_trends(seed_keywords):
-    seeds = seed_keywords[:MAX_TRENDS_SEEDS]
-    pytrends = TrendReq(hl="en-US", tz=300)
-    pytrends.build_payload(seeds, cat=0, timeframe=TRENDS_TIMEFRAME, geo=TRENDS_GEO)
-
-    ideas = []
-    seen = set()
-
-    interest_df = pytrends.interest_over_time()
-    if not interest_df.empty:
-        for seed in seeds:
-            if seed in interest_df.columns:
-                avg_interest = round(float(interest_df[seed].mean()), 1)
-                seen.add(seed)
-                ideas.append({
-                    "keyword": seed,
-                    "avg_monthly_searches": None,
-                    "competition": None,
-                    "relative_interest": avg_interest,
-                    "source": "google_trends_seed",
-                })
-
-    related = pytrends.related_queries()
-    for seed, data in related.items():
-        for kind in ("top", "rising"):
-            df = data.get(kind)
-            if df is None or df.empty:
-                continue
-            for _, row in df.iterrows():
-                query = str(row["query"])
-                if query in seen:
-                    continue
-                seen.add(query)
-                value = row["value"]
-                ideas.append({
-                    "keyword": query,
-                    "avg_monthly_searches": None,
-                    "competition": None,
-                    "relative_interest": float(value) if kind == "top" else None,
-                    "rising_percent": float(value) if kind == "rising" else None,
-                    "source": f"google_trends_related_{kind}",
-                })
-
     return ideas
 
 
@@ -191,14 +144,100 @@ def filter_and_rank(ideas, top_n=MAX_RESULTS):
     return filtered[:top_n]
 
 
+def _dedupe_key(keyword):
+    """Same key for near-copies: 'plumbers near near me' == 'near me plumber'."""
+    tokens = []
+    for word in re.findall(r"[a-z0-9']+", keyword.lower()):
+        word = word[:-1] if len(word) > 3 and word.endswith("s") else word
+        if word in STOPWORDS or (tokens and tokens[-1] == word):
+            continue
+        tokens.append(word)
+    return " ".join(sorted(set(tokens)))
+
+
+def dedupe_ideas(ideas):
+    """Keep only the best-scoring keyword from each group of near-copies."""
+    best = {}
+    for idea in ideas:
+        key = _dedupe_key(idea["keyword"])
+        if key not in best or keyword_score(idea) > keyword_score(best[key]):
+            best[key] = idea
+    return list(best.values())
+
+
+INFORMATIONAL_PATTERN = re.compile(
+    r"\b(how to|how do|what is|what are|why|meaning|definition|diy|do it yourself|free|"
+    r"jobs?|careers?|hiring|salary|course|courses|training|tutorial|pdf|ppt|images?|"
+    r"wikipedia|reddit|quora|youtube|video|videos|books?|syllabus|exam|interview)\b",
+    re.IGNORECASE,
+)
+
+
+def drop_informational(ideas):
+    """Remove searches that show research or job-seeking intent, not buying intent."""
+    kept = [i for i in ideas if not INFORMATIONAL_PATTERN.search(i["keyword"])]
+    return kept if len(kept) >= MIN_KEPT_AFTER_FILTER else ideas
+
+
+def drop_unaffordable(ideas, monthly_budget):
+    """Drop keywords whose click price is so high the daily budget buys fewer than
+    4 clicks. Only uses real Google click prices; keywords with no price data stay.
+    Skipped if it would leave too few keywords."""
+    if not monthly_budget:
+        return ideas
+    max_cpc = (monthly_budget / 30) / MIN_DAILY_CLICKS
+    kept = [i for i in ideas if not i.get("cpc_high_pkr") or i["cpc_high_pkr"] <= max_cpc]
+    return kept if len(kept) >= MIN_KEPT_AFTER_FILTER else ideas
+
+
+def select_high_intent_keywords(business_description, ideas):
+    """Ask Claude to keep only high-intent, conversion-focused keywords that fit this
+    business. Returns the ideas unchanged if the AI step fails or keeps too few."""
+    candidates = ideas[:RELEVANCE_CANDIDATES]
+    if len(candidates) <= MIN_KEPT_AFTER_FILTER:
+        return ideas
+    try:
+        client = require_api_key()
+        listing = ", ".join(i["keyword"] for i in candidates)
+        response = client.messages.create(
+            model=SEED_MODEL,
+            max_tokens=1500,
+            thinking={"type": "disabled"},
+            messages=[{"role": "user", "content": (
+                "A business is described as: " + business_description + "\n\n"
+                "Below are candidate Google search keywords. Keep ONLY high-intent, "
+                "conversion-focused keywords: searches by someone ready to hire, buy, book or "
+                "call THIS business (service + location, 'near me', price/cost/quote, emergency, "
+                "book/hire/order). Remove: informational or research searches (how to, what is, "
+                "ideas, guides), job seekers, students, DIY, free-stuff seekers, keywords about "
+                "other kinds of business, other cities the business does not serve, and "
+                "competitor brand names.\n\n"
+                "Candidates: " + listing + "\n\n"
+                'Respond with ONLY valid JSON: {"keep": ["exact keyword", "..."]}'
+            )}],
+        )
+        text_block = next(b for b in response.content if b.type == "text")
+        keep = {k.strip().lower() for k in parse_claude_json(text_block).get("keep", []) if isinstance(k, str)}
+    except (*AGENT_FAILURE_EXCEPTIONS, StopIteration, AttributeError) as e:
+        print(f"Intent check skipped ({e}).")
+        return ideas
+    kept = [i for i in candidates if i["keyword"].lower() in keep]
+    return kept if len(kept) >= MIN_KEPT_AFTER_FILTER else ideas
+
+
 def generate_seed_keywords_with_claude(business_description, num=NUM_AI_SEEDS):
-    """Ask Claude for search phrases a customer would type, to seed Keyword Planner."""
+    """Ask Claude for search phrases a customer ready to buy would type, to seed Keyword Planner."""
     client = require_api_key()
+    shape = (
+        f"List {num} short Google search phrases (2-4 words each) that a customer who is "
+        "ready to hire or buy from this business would type: commercial or transactional "
+        "intent (service + location, 'near me', 'price', 'cost', 'book', 'hire', 'emergency'), "
+        "not informational questions. Include the location only when the business is local. "
+        "No brand names.\n"
+    )
     prompt = (
         f"A business is described as: {business_description}\n\n"
-        f"List {num} short Google search phrases (2-4 words each) that a real customer "
-        "would type when looking for this business's product or service. Include the "
-        "location only when the business is local. No brand names.\n"
+        + shape +
         'Respond with ONLY valid JSON: {"seeds": ["...", "..."]}'
     )
     response = client.messages.create(
@@ -212,33 +251,43 @@ def generate_seed_keywords_with_claude(business_description, num=NUM_AI_SEEDS):
     return [s.strip().lower() for s in seeds if isinstance(s, str) and s.strip()]
 
 
-def run(business_description, use_google_ads=False):
+def run(business_description, targeting=None, monthly_budget=None):
     seeds = extract_seed_keywords(business_description)
-    if use_google_ads:
-        # The word-splitting seeds above give Keyword Planner poor, unrelated
-        # ideas; AI-written phrases are far more relevant. Fall back if it fails.
-        try:
-            ai_seeds = generate_seed_keywords_with_claude(business_description)
-            if ai_seeds:
-                seeds = ai_seeds
-        except AGENT_FAILURE_EXCEPTIONS as e:
-            print(f"AI seed phrases failed ({e}); using word-split seeds instead.")
+    # Word-splitting gives poor, unrelated seeds; AI-written phrases understand the
+    # whole sentence. Falls back to word-splitting only if the AI step fails.
+    try:
+        ai_seeds = generate_seed_keywords_with_claude(business_description)
+        if ai_seeds:
+            seeds = ai_seeds
+    except AGENT_FAILURE_EXCEPTIONS as e:
+        print(f"AI seed phrases failed ({e}); using word-split seeds instead.")
     print(f"Seed keywords: {seeds}")
 
-    if use_google_ads:
-        try:
-            ideas = fetch_keyword_ideas_google_ads(seeds)
-        except GoogleAdsException as ex:
-            print(f"Google Ads API error: {ex}")
-            ideas = []
-    else:
-        try:
-            ideas = fetch_keyword_ideas_google_trends(seeds)
-        except Exception as e:
-            print(f"Google Trends request failed: {e}")
-            print("Google sometimes rate-limits pytrends -- try again shortly.")
-            ideas = []
+    location_names = (targeting or {}).get("locations") or []
 
+    try:
+        ideas = fetch_keyword_ideas_google_ads(seeds, location_names)
+    except GoogleAdsException as ex:
+        print(f"Google Ads API error: {ex}")
+        ideas = []
+    except RuntimeError as ex:
+        # Keyword Planner is the only keyword source, so surface a missing setup clearly --
+        # but still write the (empty) output file so no stale keywords linger.
+        print(ex)
+        os.makedirs("output", exist_ok=True)
+        with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
+            json.dump([], f, indent=2)
+        raise
+
+    # Clean up: sort, merge near-copies, keep only high-intent keywords that fit the
+    # business, then drop ones too expensive for the budget.
+    ideas = [i for i in ideas if keyword_score(i) > 0]
+    ideas.sort(key=keyword_score, reverse=True)
+    ideas = dedupe_ideas(ideas)
+    ideas = drop_informational(ideas)
+    ideas.sort(key=keyword_score, reverse=True)
+    ideas = select_high_intent_keywords(business_description, ideas)
+    ideas = drop_unaffordable(ideas, monthly_budget)
     ranked = filter_and_rank(ideas)
 
     # Always write the file, even when empty -- otherwise a failed run leaves
@@ -248,12 +297,10 @@ def run(business_description, use_google_ads=False):
     with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
         json.dump(ranked, f, indent=2)
 
-    source = "Google Ads" if use_google_ads else "Google Trends"
-    print(f"Saved {len(ranked)} keywords (real {source} data) to {OUTPUT_PATH}")
+    print(f"Saved {len(ranked)} high-intent keywords (real Google Keyword Planner data) to {OUTPUT_PATH}")
     return ranked
 
 
 if __name__ == "__main__":
-    use_ads = "--google-ads" in sys.argv
     description = input("Enter your business description: ")
-    run(description, use_google_ads=use_ads)
+    run(description)

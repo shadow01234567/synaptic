@@ -1,5 +1,4 @@
 streamlit
 anthropic
 google-ads
-pytrends
 pandas

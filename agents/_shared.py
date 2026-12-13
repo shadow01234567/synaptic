@@ -74,3 +74,52 @@ def describe_agent_error(e):
     if isinstance(e, anthropic.APIError):
         return f"Claude API error: {getattr(e, 'message', str(e))}"
     return str(e)
+
+
+def resolve_geo_constants(client, names, country_code="PK"):
+    """Google Ads geo target constants for place names, one best match per name
+    (preferring an actual City over districts/neighbourhoods). Names Google can't
+    match are simply left out, so the result may be empty."""
+    if not names:
+        return []
+    service = client.get_service("GeoTargetConstantService")
+    request = client.get_type("SuggestGeoTargetConstantsRequest")
+    request.locale = "en"
+    request.country_code = country_code
+    request.location_names.names.extend(names)
+    best = {}
+    for suggestion in service.suggest_geo_target_constants(request=request).geo_target_constant_suggestions:
+        key = suggestion.search_term.lower()
+        is_city = suggestion.geo_target_constant.target_type == "City"
+        if key not in best or (is_city and not best[key][1]):
+            best[key] = (suggestion.geo_target_constant.resource_name, is_city)
+    return [resource for resource, _ in best.values()]
+
+
+GOOGLE_ADS_ENV_KEYS = {
+    "developer_token": "GOOGLE_ADS_DEVELOPER_TOKEN",
+    "client_id": "GOOGLE_ADS_CLIENT_ID",
+    "client_secret": "GOOGLE_ADS_CLIENT_SECRET",
+    "refresh_token": "GOOGLE_ADS_REFRESH_TOKEN",
+    "login_customer_id": "GOOGLE_ADS_LOGIN_CUSTOMER_ID",
+}
+
+
+def load_google_ads_client(yaml_path="google-ads.yaml"):
+    """Google Ads client from google-ads.yaml when it exists (local use), otherwise
+    from GOOGLE_ADS_* environment variables (a hosted app's secrets). Raises a
+    RuntimeError saying what is missing, so callers can show a clear message."""
+    from google.ads.googleads.client import GoogleAdsClient
+
+    if os.path.exists(yaml_path):
+        return GoogleAdsClient.load_from_storage(yaml_path)
+
+    config = {key: os.environ.get(env) for key, env in GOOGLE_ADS_ENV_KEYS.items()}
+    missing = [GOOGLE_ADS_ENV_KEYS[k] for k, v in config.items() if not v]
+    if missing:
+        raise RuntimeError(
+            "Google Ads Keyword Planner is not set up here. Missing " + ", ".join(missing)
+            + " (or a google-ads.yaml file)."
+        )
+    config["use_proto_plus"] = True
+    return GoogleAdsClient.load_from_dict(config)

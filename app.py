@@ -538,11 +538,6 @@ with left_col:
         else:
             st.caption("Click the button above to see budget options for your business.")
 
-        use_google_ads = st.checkbox(
-            "Use Google Ads Keyword Planner instead of Google Trends (requires Basic Access)",
-            value=False,
-        )
-
         st.markdown("<hr>", unsafe_allow_html=True)
         run_clicked = st.button("Run Pipeline", type="primary", use_container_width=True)
 
@@ -631,11 +626,17 @@ if run_clicked:
                 set_row(2, "running", "Searching the web...")
                 with ThreadPoolExecutor(max_workers=2) as executor:
                     keywords_future = executor.submit(
-                        keyword_agent.run, composed_description, use_google_ads=use_google_ads
+                        keyword_agent.run, composed_description,
+                        targeting=targeting, monthly_budget=monthly_budget
                     )
                     competitors_future = executor.submit(competitor_agent.run, composed_description)
 
-                    st.session_state["keywords"] = keywords_future.result()
+                    st.session_state["keywords"] = []
+                    keyword_setup_error = None
+                    try:
+                        st.session_state["keywords"] = keywords_future.result()
+                    except RuntimeError as e:
+                        keyword_setup_error = str(e)
                     if st.session_state["keywords"]:
                         set_row(1, "done", f"{len(st.session_state['keywords'])} keywords found")
                     else:
@@ -650,20 +651,12 @@ if run_clicked:
                         st.warning(f"Competitor Agent skipped: {describe_agent_error(e)}")
 
                 if not st.session_state["keywords"]:
-                    if use_google_ads:
-                        st.warning(
-                            "No keyword data came back from Google Ads Keyword Planner. This "
-                            "requires Google Ads Basic Access, which is still pending approval "
-                            "-- uncheck the box above to use Google Trends instead. The rest of "
-                            "the pipeline will still run using the business description alone."
-                        )
-                    else:
-                        st.warning(
-                            "No keyword data came back from Google Trends. This can happen if "
-                            "Google is temporarily rate-limiting requests -- try running again "
-                            "in a moment. The rest of the pipeline will still run using the "
-                            "business description alone."
-                        )
+                    st.warning(
+                        (keyword_setup_error or
+                         "No keyword data came back from Google Keyword Planner for this business and "
+                         "location.")
+                        + " The rest of the pipeline will still run using the business description alone."
+                    )
 
                 set_row(3, "running", "Identifying negative keywords...")
                 set_row(4, "running", "Writing themed ad copy...")

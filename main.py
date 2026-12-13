@@ -12,8 +12,7 @@ pair runs concurrently:
   Stage 4:            reporting_agent
 
 Usage:
-    python main.py               # keyword_agent uses real Google Trends data (no Google Ads needed)
-    python main.py --google-ads  # keyword_agent uses real Google Ads Keyword Planner (needs Basic Access)
+    python main.py   # keyword_agent uses real Google Ads Keyword Planner data (needs Basic Access)
 """
 
 import sys
@@ -30,7 +29,7 @@ from agents import reporting_agent
 from agents._shared import AGENT_FAILURE_EXCEPTIONS, describe_agent_error
 
 
-def run_pipeline(business_description, use_google_ads=False):
+def run_pipeline(business_description):
     check = description_validator.validate_description(business_description)
     if not check["is_valid"]:
         print("=" * 60)
@@ -45,7 +44,7 @@ def run_pipeline(business_description, use_google_ads=False):
     print("=" * 60)
     with ThreadPoolExecutor(max_workers=2) as executor:
         keywords_future = executor.submit(
-            keyword_agent.run, business_description, use_google_ads=use_google_ads
+            keyword_agent.run, business_description
         )
         competitors_future = executor.submit(competitor_agent.run, business_description)
 
@@ -100,6 +99,5 @@ def run_pipeline(business_description, use_google_ads=False):
 
 
 if __name__ == "__main__":
-    use_ads = "--google-ads" in sys.argv
     description = intake_agent.collect_business_context()
-    run_pipeline(description, use_google_ads=use_ads)
+    run_pipeline(description)

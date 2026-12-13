@@ -31,7 +31,7 @@ from google.ads.googleads.client import GoogleAdsClient
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agents._shared import STOPWORDS, hash_range, load_json
+from agents._shared import STOPWORDS, hash_range, load_json, resolve_geo_constants
 
 AD_COPY_INPUT_PATH = os.path.join("output", "ad_copy.json")
 NEGATIVE_KEYWORDS_INPUT_PATH = os.path.join("output", "negative_keywords.json")
@@ -106,20 +106,7 @@ def build_location_operations(client, campaign_resource_name, targeting):
             ops.append(op)
 
     elif locations:
-        geo_service = client.get_service("GeoTargetConstantService")
-        request = client.get_type("SuggestGeoTargetConstantsRequest")
-        request.locale = "en"
-        request.country_code = "PK"
-        request.location_names.names.extend(locations)
-        # Google returns many matches per name (districts, neighbourhoods, ...); keep
-        # one per name, preferring an actual City.
-        best = {}
-        for suggestion in geo_service.suggest_geo_target_constants(request=request).geo_target_constant_suggestions:
-            name = suggestion.search_term.lower()
-            is_city = suggestion.geo_target_constant.target_type == "City"
-            if name not in best or (is_city and not best[name][1]):
-                best[name] = (suggestion.geo_target_constant.resource_name, is_city)
-        for resource, _ in best.values():
+        for resource in resolve_geo_constants(client, locations):
             op = client.get_type("CampaignCriterionOperation")
             op.create.campaign = campaign_resource_name
             op.create.location.geo_target_constant = resource
