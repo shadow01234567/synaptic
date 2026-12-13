@@ -18,6 +18,7 @@ No fabricated/hashed data is generated anywhere in this file.
 import json
 import os
 import re
+import statistics
 import sys
 
 from google.ads.googleads.errors import GoogleAdsException
@@ -36,6 +37,9 @@ GEO_TARGET_CONSTANT = "geoTargetConstants/2586"    # Pakistan (Google Ads)
 OUTPUT_PATH = os.path.join("output", "keywords.json")
 MAX_RESULTS = 30
 SEED_MODEL = "claude-haiku-4-5"
+DAILY_BUDGET_PER_KEYWORD = 60   # Rs. of daily budget needed to test one keyword properly
+MIN_KEYWORDS = 5
+MIN_CPC_SAMPLES = 3       # need at least this many priced keywords to trust a typical click price
 COMMERCIAL_BOOST = 1.5
 MIN_DAILY_CLICKS = 4        # a keyword must let the daily budget buy at least this many clicks
 MIN_KEPT_AFTER_FILTER = 5   # never filter down to fewer keywords than this
@@ -136,6 +140,14 @@ def fetch_keyword_ideas_google_ads(seed_keywords, location_names=None):
             "source": "google_ads",
         })
     return ideas
+
+
+def keyword_limit(monthly_budget):
+    """How many keywords this budget can test properly. A small budget spread over many
+    keywords tells you nothing, so start with a few and widen later using real results."""
+    if not monthly_budget:
+        return MAX_RESULTS
+    return max(MIN_KEYWORDS, min(MAX_RESULTS, int((monthly_budget / 30) // DAILY_BUDGET_PER_KEYWORD)))
 
 
 def filter_and_rank(ideas, top_n=MAX_RESULTS):
@@ -251,6 +263,23 @@ def generate_seed_keywords_with_claude(business_description, num=NUM_AI_SEEDS):
     return [s.strip().lower() for s in seeds if isinstance(s, str) and s.strip()]
 
 
+def typical_cpc_pkr(business_description, location_names=None):
+    """Typical top-of-page click price (PKR) for this business's buying-intent searches,
+    from real Keyword Planner data. Returns {"cpc": float or None, "samples": int}; the
+    cpc is None when Google has no price data (common for small local keywords) or
+    Keyword Planner is not available here. Never raises."""
+    try:
+        seeds = generate_seed_keywords_with_claude(business_description) or extract_seed_keywords(business_description)
+        ideas = fetch_keyword_ideas_google_ads(seeds, location_names)
+    except (*AGENT_FAILURE_EXCEPTIONS, GoogleAdsException):
+        return {"cpc": None, "samples": 0}
+    ideas = drop_informational(ideas)
+    prices = [(i["cpc_low_pkr"] + i["cpc_high_pkr"]) / 2 for i in ideas if i.get("cpc_high_pkr")]
+    if len(prices) < MIN_CPC_SAMPLES:
+        return {"cpc": None, "samples": len(prices)}
+    return {"cpc": round(statistics.median(prices), 1), "samples": len(prices)}
+
+
 def run(business_description, targeting=None, monthly_budget=None):
     seeds = extract_seed_keywords(business_description)
     # Word-splitting gives poor, unrelated seeds; AI-written phrases understand the
@@ -281,14 +310,16 @@ def run(business_description, targeting=None, monthly_budget=None):
 
     # Clean up: sort, merge near-copies, keep only high-intent keywords that fit the
     # business, then drop ones too expensive for the budget.
-    ideas = [i for i in ideas if keyword_score(i) > 0]
+    # Low search numbers are fine -- local buying searches are small. Only drop keywords
+    # Google gave no data for at all.
+    ideas = [i for i in ideas if i.get("avg_monthly_searches") is not None]
     ideas.sort(key=keyword_score, reverse=True)
     ideas = dedupe_ideas(ideas)
     ideas = drop_informational(ideas)
     ideas.sort(key=keyword_score, reverse=True)
     ideas = select_high_intent_keywords(business_description, ideas)
     ideas = drop_unaffordable(ideas, monthly_budget)
-    ranked = filter_and_rank(ideas)
+    ranked = filter_and_rank(ideas, top_n=keyword_limit(monthly_budget))
 
     # Always write the file, even when empty -- otherwise a failed run leaves
     # downstream agents (and the dashboard) silently reading a stale
@@ -297,7 +328,7 @@ def run(business_description, targeting=None, monthly_budget=None):
     with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
         json.dump(ranked, f, indent=2)
 
-    print(f"Saved {len(ranked)} high-intent keywords (real Google Keyword Planner data) to {OUTPUT_PATH}")
+    print(f"Saved {len(ranked)} high-intent keywords (limit {keyword_limit(monthly_budget)} for this budget) (real Google Keyword Planner data) to {OUTPUT_PATH}")
     return ranked
 
 

@@ -73,15 +73,24 @@ def describe_targeting(targeting):
     return places
 
 
-def geocode_place(name):
-    """Latitude/longitude for a place in Pakistan, from OpenStreetMap's free search. None if not found."""
-    query = urllib.parse.urlencode({"q": name, "format": "json", "limit": 1, "countrycodes": "pk"})
+def lookup_place(name):
+    """Look a place up in Pakistan on OpenStreetMap's free search. Returns
+    {"lat", "lon", "name"} (name in English) or None if it can't be found."""
+    query = urllib.parse.urlencode(
+        {"q": name, "format": "json", "limit": 1, "countrycodes": "pk", "accept-language": "en"}
+    )
     request = urllib.request.Request(f"{GEOCODE_URL}?{query}", headers={"User-Agent": "SynapticAds/1.0"})
     with urllib.request.urlopen(request, timeout=15) as response:
         results = json.load(response)
     if not results:
         return None
-    return float(results[0]["lat"]), float(results[0]["lon"])
+    return {"lat": float(results[0]["lat"]), "lon": float(results[0]["lon"]), "name": results[0]["display_name"]}
+
+
+def geocode_place(name):
+    """Latitude/longitude for a place in Pakistan. None if not found."""
+    place = lookup_place(name)
+    return (place["lat"], place["lon"]) if place else None
 
 
 def build_location_operations(client, campaign_resource_name, targeting):

@@ -483,12 +483,15 @@ with left_col:
                 with st.spinner("Reading website and working out a budget..."):
                     summary = intake_agent.fetch_website_summary(website_url.strip())
                     if summary:
+                        review = intake_agent.review_business(summary, locations, campaign_goals, usp)
+                        price = keyword_agent.typical_cpc_pkr(summary, locations)
                         st.session_state["site_analysis"] = {
                             "key": analysis_key,
                             "summary": summary,
                             "id": time.time(),
-                            "review": intake_agent.review_business(summary, locations, campaign_goals, usp),
-                            **intake_agent.recommend_budgets(summary, locations),
+                            "review": review,
+                            "location_checks": intake_agent.check_locations(locations, targeting["mode"]),
+                            **intake_agent.recommend_budgets(summary, locations, cpc=price["cpc"], niche=review.get("niche")),
                         }
                     else:
                         st.session_state.pop("site_analysis", None)
@@ -502,7 +505,23 @@ with left_col:
         monthly_budget = 0
         clarifications = {}
         unanswered_questions = 0
+        location_problem = None
         if analysis:
+            checks = analysis.get("location_checks") or []
+            if checks:
+                st.markdown('<div class="f-label">Locations check</div>', unsafe_allow_html=True)
+                for c in checks:
+                    if not c["ok"]:
+                        st.error(f"'{c['input']}' was not found. Check the spelling.")
+                    elif c["suspicious"]:
+                        st.warning(f"'{c['input']}' matched: {c['matched']}. That may be the wrong place -- try adding the city, or use the radius option.")
+                    else:
+                        st.caption(f"'{c['input']}' -> {c['matched']}")
+                if any(not c["ok"] for c in checks):
+                    location_problem = "fix the locations that were not found"
+                elif not st.checkbox("These matched places are correct", key=f"loc_ok_{analysis['id']}"):
+                    location_problem = "confirm that the matched places are correct"
+
             review = analysis.get("review") or {}
             if review.get("understood"):
                 st.markdown('<div class="f-label">What Claude understood</div>', unsafe_allow_html=True)
@@ -524,7 +543,11 @@ with left_col:
                 else:
                     unanswered_questions += 1
 
-            st.caption(f"Recommended for: {analysis['niche']}")
+            source_note = (
+                "based on real Google click prices" if analysis.get("source") == "google"
+                else "an estimate -- Google has no click-price data for this business"
+            )
+            st.caption(f"Recommended for: {analysis['niche']} ({source_note})")
             options = analysis["options"]
             choice = st.radio(
                 "Monthly budget",
@@ -583,6 +606,8 @@ if run_clicked:
         missing.append("a budget (click 'Analyze website & recommend budget')")
     if unanswered_questions:
         missing.append("answers to Claude's questions")
+    if location_problem:
+        missing.append(location_problem)
 
     if missing:
         st.error("Please add " + ", ".join(missing) + " before running.")

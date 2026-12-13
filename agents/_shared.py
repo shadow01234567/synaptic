@@ -76,12 +76,12 @@ def describe_agent_error(e):
     return str(e)
 
 
-def resolve_geo_constants(client, names, country_code="PK"):
-    """Google Ads geo target constants for place names, one best match per name
-    (preferring an actual City over districts/neighbourhoods). Names Google can't
-    match are simply left out, so the result may be empty."""
+def match_geo_targets(client, names, country_code="PK"):
+    """Match place names to Google Ads geo targets. Returns {lowercase name: (resource_name,
+    canonical_name)} with one best match per name (preferring an actual City over districts
+    and neighbourhoods). Names Google can't match are absent from the result."""
     if not names:
-        return []
+        return {}
     service = client.get_service("GeoTargetConstantService")
     request = client.get_type("SuggestGeoTargetConstantsRequest")
     request.locale = "en"
@@ -90,10 +90,16 @@ def resolve_geo_constants(client, names, country_code="PK"):
     best = {}
     for suggestion in service.suggest_geo_target_constants(request=request).geo_target_constant_suggestions:
         key = suggestion.search_term.lower()
-        is_city = suggestion.geo_target_constant.target_type == "City"
-        if key not in best or (is_city and not best[key][1]):
-            best[key] = (suggestion.geo_target_constant.resource_name, is_city)
-    return [resource for resource, _ in best.values()]
+        geo = suggestion.geo_target_constant
+        is_city = geo.target_type == "City"
+        if key not in best or (is_city and not best[key][2]):
+            best[key] = (geo.resource_name, geo.canonical_name, is_city)
+    return {k: (resource, canonical) for k, (resource, canonical, _) in best.items()}
+
+
+def resolve_geo_constants(client, names, country_code="PK"):
+    """Google Ads geo target constants (resource names) for place names; may be empty."""
+    return [resource for resource, _ in match_geo_targets(client, names, country_code).values()]
 
 
 GOOGLE_ADS_ENV_KEYS = {
