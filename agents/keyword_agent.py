@@ -34,7 +34,7 @@ from pytrends.request import TrendReq
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agents._shared import STOPWORDS
+from agents._shared import AGENT_FAILURE_EXCEPTIONS, STOPWORDS, parse_claude_json, require_api_key
 
 GOOGLE_ADS_YAML_PATH = "google-ads.yaml"
 LANGUAGE_CONSTANT = "languageConstants/1000"       # English
@@ -44,6 +44,8 @@ TRENDS_TIMEFRAME = "today 12-m"
 OUTPUT_PATH = os.path.join("output", "keywords.json")
 MAX_RESULTS = 30
 MAX_TRENDS_SEEDS = 5   # Google Trends allows at most 5 terms per comparison
+SEED_MODEL = "claude-haiku-4-5"
+NUM_AI_SEEDS = 8
 
 SOURCE_LABELS = {
     "google_ads": "Keyword Planner",
@@ -189,8 +191,38 @@ def filter_and_rank(ideas, top_n=MAX_RESULTS):
     return filtered[:top_n]
 
 
+def generate_seed_keywords_with_claude(business_description, num=NUM_AI_SEEDS):
+    """Ask Claude for search phrases a customer would type, to seed Keyword Planner."""
+    client = require_api_key()
+    prompt = (
+        f"A business is described as: {business_description}\n\n"
+        f"List {num} short Google search phrases (2-4 words each) that a real customer "
+        "would type when looking for this business's product or service. Include the "
+        "location only when the business is local. No brand names.\n"
+        'Respond with ONLY valid JSON: {"seeds": ["...", "..."]}'
+    )
+    response = client.messages.create(
+        model=SEED_MODEL,
+        max_tokens=512,
+        thinking={"type": "disabled"},
+        messages=[{"role": "user", "content": prompt}],
+    )
+    text_block = next(b for b in response.content if b.type == "text")
+    seeds = parse_claude_json(text_block).get("seeds", [])
+    return [s.strip().lower() for s in seeds if isinstance(s, str) and s.strip()]
+
+
 def run(business_description, use_google_ads=False):
     seeds = extract_seed_keywords(business_description)
+    if use_google_ads:
+        # The word-splitting seeds above give Keyword Planner poor, unrelated
+        # ideas; AI-written phrases are far more relevant. Fall back if it fails.
+        try:
+            ai_seeds = generate_seed_keywords_with_claude(business_description)
+            if ai_seeds:
+                seeds = ai_seeds
+        except AGENT_FAILURE_EXCEPTIONS as e:
+            print(f"AI seed phrases failed ({e}); using word-split seeds instead.")
     print(f"Seed keywords: {seeds}")
 
     if use_google_ads:

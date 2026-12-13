@@ -12,6 +12,7 @@ real pipeline output -- nothing here is placeholder/demo data.
 
 import html
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -22,6 +23,7 @@ from agents import (
     campaign_agent,
     competitor_agent,
     description_validator,
+    intake_agent,
     keyword_agent,
     negative_keyword_agent,
     reporting_agent,
@@ -413,33 +415,79 @@ with left_col:
     with st.container(border=True):
         st.markdown('<div class="card-title"><i class="ti ti-building-store"></i> Business details</div>', unsafe_allow_html=True)
 
-        st.markdown('<div class="f-label">Business name</div>', unsafe_allow_html=True)
-        business_name = st.text_input("Business name", placeholder="e.g. Sucoy HVAC", label_visibility="collapsed")
-
-        st.markdown('<div class="f-label">Website URL (optional)</div>', unsafe_allow_html=True)
+        st.markdown('<div class="f-label">Website URL</div>', unsafe_allow_html=True)
         website_url = st.text_input("Website URL", placeholder="e.g. sucoy-hvac.com", label_visibility="collapsed")
 
-        st.markdown('<div class="f-label">Business description</div>', unsafe_allow_html=True)
-        business_description = st.text_area(
-            "Business description",
-            placeholder="What does the business do, and who is it for?",
+        st.markdown('<div class="f-label">Target locations</div>', unsafe_allow_html=True)
+        targeting_mode = st.radio(
+            "Targeting type", ["Cities", "Radius around a place"], horizontal=True, label_visibility="collapsed"
+        )
+        is_radius = targeting_mode != "Cities"
+        target_locations = st.text_input(
+            "Target locations",
+            placeholder="e.g. Gulshan-e-Iqbal Karachi, DHA Lahore" if is_radius else "e.g. Lahore, Karachi, Islamabad",
             label_visibility="collapsed",
-            height=80,
         )
-
-        st.markdown('<div class="f-label">Target city</div>', unsafe_allow_html=True)
-        target_city = st.text_input("Target city", placeholder="e.g. Lahore", label_visibility="collapsed")
-
-        st.markdown('<div class="f-label">Monthly budget (Rs.)</div>', unsafe_allow_html=True)
-        monthly_budget = st.number_input(
-            "Monthly budget", min_value=0, step=500, value=30000, label_visibility="collapsed"
-        )
+        radius_km = None
+        if is_radius:
+            radius_km = st.number_input(
+                "Radius (km) around each place", min_value=1, max_value=500, value=10, step=1
+            )
 
         st.markdown('<div class="f-label">Campaign goals</div>', unsafe_allow_html=True)
         campaign_goals = st.text_input("Campaign goals", placeholder="e.g. Phone calls and lead forms", label_visibility="collapsed")
 
         st.markdown('<div class="f-label">Why better than competitors?</div>', unsafe_allow_html=True)
         usp = st.text_input("USP", placeholder="e.g. Same-day service, certified technicians", label_visibility="collapsed")
+
+        # Budget is chosen from recommendations for this business's niche, never typed in.
+        # The recommendation needs the website and locations, so it is a separate step.
+        locations = [x.strip() for x in re.split(r"[,;\n]", target_locations) if x.strip()]
+        analysis_key = (website_url.strip().lower(), tuple(l.lower() for l in locations), radius_km)
+        targeting = {
+            "mode": "radius" if is_radius else "cities",
+            "locations": locations,
+            "radius_km": int(radius_km) if is_radius else None,
+        }
+        location_text = campaign_agent.describe_targeting(targeting)
+
+        st.markdown('<div class="f-label">Monthly budget</div>', unsafe_allow_html=True)
+        if st.button("Analyze website & recommend budget", use_container_width=True):
+            if not website_url.strip() or not locations:
+                st.error("Enter the website and at least one target location first.")
+            else:
+                with st.spinner("Reading website and working out a budget..."):
+                    summary = intake_agent.fetch_website_summary(website_url.strip())
+                    if summary:
+                        st.session_state["site_analysis"] = {
+                            "key": analysis_key,
+                            "summary": summary,
+                            **intake_agent.recommend_budgets(summary, locations),
+                        }
+                    else:
+                        st.session_state.pop("site_analysis", None)
+                        st.error("Could not read that website. Check the address and try again.")
+
+        analysis = st.session_state.get("site_analysis")
+        if analysis and analysis["key"] != analysis_key:
+            analysis = None
+            st.info("Website or locations changed -- analyze again to refresh the budget.")
+
+        monthly_budget = 0
+        if analysis:
+            st.caption(f"Recommended for: {analysis['niche']}")
+            options = analysis["options"]
+            choice = st.radio(
+                "Monthly budget",
+                range(len(options)),
+                index=1,
+                format_func=lambda i: f"{options[i]['label']} -- Rs. {options[i]['monthly_pkr']:,} / month",
+                label_visibility="collapsed",
+            )
+            st.caption(options[choice]["reason"])
+            monthly_budget = options[choice]["monthly_pkr"]
+        else:
+            st.caption("Click the button above to see budget options for your business.")
 
         use_google_ads = st.checkbox(
             "Use Google Ads Keyword Planner instead of Google Trends (requires Basic Access)",
@@ -477,102 +525,132 @@ with left_col:
 # tabs reflect this run's fresh results)
 # ---------------------------------------------------------------------------
 if run_clicked:
-    composed_description = _compose_description(
-        business_name, website_url, business_description, target_city, campaign_goals, usp
-    )
-    if not composed_description.strip():
-        st.error("Please enter at least a business description.")
+    # Required-field check first, so a half-filled form never starts a paid run.
+    missing = []
+    if not website_url.strip():
+        missing.append("a website URL")
+    if not locations:
+        missing.append("at least one target location")
+    if not campaign_goals.strip():
+        missing.append("a campaign goal")
+    if not usp.strip():
+        missing.append("why you are better than competitors")
+    if not monthly_budget:
+        missing.append("a budget (click 'Analyze website & recommend budget')")
+
+    if missing:
+        st.error("Please add " + ", ".join(missing) + " before running.")
     else:
-        set_row(0, "running", "Checking description...")
-        # Validate only the raw description text -- the labeled segments
-        # _compose_description() adds (Business name:, Target location:, etc.)
-        # read as bolted-on metadata to the validator and cause false rejections.
-        check = description_validator.validate_description(business_description)
-
-        if not check["is_valid"]:
-            set_row(0, "error", "Invalid description")
-            st.error(f"This doesn't look like a valid business description. {check['reason']}")
+        # Reuse the website summary read during the budget step -- no second fetch.
+        site_summary = analysis["summary"]
+        if not site_summary:
+            set_row(0, "error", "Website not readable")
+            st.error("Could not read that website. Check the address and try again.")
         else:
-            set_row(0, "done", "Business validated")
+            business_name = intake_agent.name_from_url(website_url)
+            business_description = f"{business_name}. {site_summary}"
+            composed_description = _compose_description(
+                "", website_url, business_description, location_text, campaign_goals, usp
+            )
+            intake_agent.save_profile(
+                site_summary,
+                {
+                    "geography": location_text,
+                    "budget": str(monthly_budget),
+                    "goal": campaign_goals,
+                    "differentiation": usp,
+                },
+                website_url.strip(),
+            )
 
-            set_row(1, "running", "Fetching real keyword data...")
-            set_row(2, "running", "Searching the web...")
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                keywords_future = executor.submit(
-                    keyword_agent.run, composed_description, use_google_ads=use_google_ads
-                )
-                competitors_future = executor.submit(competitor_agent.run, composed_description)
+            set_row(0, "running", "Checking description...")
+            check = description_validator.validate_description(site_summary)
 
-                st.session_state["keywords"] = keywords_future.result()
-                if st.session_state["keywords"]:
-                    set_row(1, "done", f"{len(st.session_state['keywords'])} keywords found")
-                else:
-                    set_row(1, "error", "No keyword data returned")
-
-                st.session_state["competitors"] = []
-                try:
-                    st.session_state["competitors"] = competitors_future.result()
-                    set_row(2, "done", f"{len(st.session_state['competitors'])} competitors tracked")
-                except AGENT_FAILURE_EXCEPTIONS as e:
-                    set_row(2, "error", "Skipped")
-                    st.warning(f"Competitor Agent skipped: {describe_agent_error(e)}")
-
-            if not st.session_state["keywords"]:
-                if use_google_ads:
-                    st.warning(
-                        "No keyword data came back from Google Ads Keyword Planner. This "
-                        "requires Google Ads Basic Access, which is still pending approval "
-                        "-- uncheck the box above to use Google Trends instead. The rest of "
-                        "the pipeline will still run using the business description alone."
-                    )
-                else:
-                    st.warning(
-                        "No keyword data came back from Google Trends. This can happen if "
-                        "Google is temporarily rate-limiting requests -- try running again "
-                        "in a moment. The rest of the pipeline will still run using the "
-                        "business description alone."
-                    )
-
-            set_row(3, "running", "Identifying negative keywords...")
-            set_row(4, "running", "Writing themed ad copy...")
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                negative_future = executor.submit(negative_keyword_agent.run, composed_description)
-                ad_copy_future = executor.submit(ad_writing_agent.run, composed_description)
-
-                st.session_state["negative_keywords"] = None
-                try:
-                    st.session_state["negative_keywords"] = negative_future.result()
-                    set_row(3, "done", f"{len(st.session_state['negative_keywords'])} negatives identified")
-                except AGENT_FAILURE_EXCEPTIONS as e:
-                    set_row(3, "error", "Skipped")
-                    st.warning(f"Negative Keyword Agent skipped: {describe_agent_error(e)}")
-
-                st.session_state["ad_copy"] = None
-                try:
-                    st.session_state["ad_copy"] = ad_copy_future.result()
-                    n_groups = len(st.session_state["ad_copy"].get("ad_groups", []))
-                    set_row(4, "done", f"{n_groups} ad groups created")
-                except AGENT_FAILURE_EXCEPTIONS as e:
-                    set_row(4, "error", "Failed")
-                    st.error(f"Ad Writing Agent failed: {describe_agent_error(e)}")
-
-            st.session_state["campaign_plan"] = None
-            st.session_state["report"] = None
-            if st.session_state["ad_copy"]:
-                set_row(5, "running", "Assembling campaign...")
-                st.session_state["campaign_plan"] = campaign_agent.run(
-                    composed_description, monthly_budget=monthly_budget or None, website_url=website_url
-                )
-                set_row(5, "done", "Campaign assembled -- paused")
-
-                set_row(6, "running", "Generating report...")
-                st.session_state["report"] = reporting_agent.run()
-                set_row(6, "done", "Report ready")
+            if not check["is_valid"]:
+                set_row(0, "error", "Invalid description")
+                st.error(f"This doesn't look like a valid business description. {check['reason']}")
             else:
-                set_row(5, "idle", "Skipped -- no ad copy")
-                set_row(6, "idle", "Skipped -- no campaign")
+                set_row(0, "done", "Business validated")
 
-            st.session_state["last_run_ts"] = time.time()
+                set_row(1, "running", "Fetching real keyword data...")
+                set_row(2, "running", "Searching the web...")
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    keywords_future = executor.submit(
+                        keyword_agent.run, composed_description, use_google_ads=use_google_ads
+                    )
+                    competitors_future = executor.submit(competitor_agent.run, composed_description)
+
+                    st.session_state["keywords"] = keywords_future.result()
+                    if st.session_state["keywords"]:
+                        set_row(1, "done", f"{len(st.session_state['keywords'])} keywords found")
+                    else:
+                        set_row(1, "error", "No keyword data returned")
+
+                    st.session_state["competitors"] = []
+                    try:
+                        st.session_state["competitors"] = competitors_future.result()
+                        set_row(2, "done", f"{len(st.session_state['competitors'])} competitors tracked")
+                    except AGENT_FAILURE_EXCEPTIONS as e:
+                        set_row(2, "error", "Skipped")
+                        st.warning(f"Competitor Agent skipped: {describe_agent_error(e)}")
+
+                if not st.session_state["keywords"]:
+                    if use_google_ads:
+                        st.warning(
+                            "No keyword data came back from Google Ads Keyword Planner. This "
+                            "requires Google Ads Basic Access, which is still pending approval "
+                            "-- uncheck the box above to use Google Trends instead. The rest of "
+                            "the pipeline will still run using the business description alone."
+                        )
+                    else:
+                        st.warning(
+                            "No keyword data came back from Google Trends. This can happen if "
+                            "Google is temporarily rate-limiting requests -- try running again "
+                            "in a moment. The rest of the pipeline will still run using the "
+                            "business description alone."
+                        )
+
+                set_row(3, "running", "Identifying negative keywords...")
+                set_row(4, "running", "Writing themed ad copy...")
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    negative_future = executor.submit(negative_keyword_agent.run, composed_description)
+                    ad_copy_future = executor.submit(ad_writing_agent.run, composed_description)
+
+                    st.session_state["negative_keywords"] = None
+                    try:
+                        st.session_state["negative_keywords"] = negative_future.result()
+                        set_row(3, "done", f"{len(st.session_state['negative_keywords'])} negatives identified")
+                    except AGENT_FAILURE_EXCEPTIONS as e:
+                        set_row(3, "error", "Skipped")
+                        st.warning(f"Negative Keyword Agent skipped: {describe_agent_error(e)}")
+
+                    st.session_state["ad_copy"] = None
+                    try:
+                        st.session_state["ad_copy"] = ad_copy_future.result()
+                        n_groups = len(st.session_state["ad_copy"].get("ad_groups", []))
+                        set_row(4, "done", f"{n_groups} ad groups created")
+                    except AGENT_FAILURE_EXCEPTIONS as e:
+                        set_row(4, "error", "Failed")
+                        st.error(f"Ad Writing Agent failed: {describe_agent_error(e)}")
+
+                st.session_state["campaign_plan"] = None
+                st.session_state["report"] = None
+                if st.session_state["ad_copy"]:
+                    set_row(5, "running", "Assembling campaign...")
+                    st.session_state["campaign_plan"] = campaign_agent.run(
+                        composed_description, monthly_budget=monthly_budget or None, website_url=website_url,
+                        targeting=targeting,
+                    )
+                    set_row(5, "done", "Campaign assembled -- paused")
+
+                    set_row(6, "running", "Generating report...")
+                    st.session_state["report"] = reporting_agent.run()
+                    set_row(6, "done", "Report ready")
+                else:
+                    set_row(5, "idle", "Skipped -- no ad copy")
+                    set_row(6, "idle", "Skipped -- no campaign")
+
+                st.session_state["last_run_ts"] = time.time()
 
 # ---------------------------------------------------------------------------
 # Right column: tabbed results

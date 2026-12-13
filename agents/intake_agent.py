@@ -11,16 +11,19 @@ Website fetching is best-effort: if it's skipped or fails, the pipeline
 still runs on the description + question answers alone.
 """
 
+import json
 import os
+import re
 import sys
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agents._shared import AGENT_FAILURE_EXCEPTIONS, describe_agent_error, require_api_key
+from agents._shared import AGENT_FAILURE_EXCEPTIONS, describe_agent_error, parse_claude_json, require_api_key
 
 MODEL = "claude-haiku-4-5"
 MAX_FETCH_USES = 3
+PROFILE_PATH = os.path.join("output", "business_profile.json")
 
 QUESTIONS = [
     ("product", "What do you sell, and what's your single most profitable product/service?"),
@@ -81,13 +84,150 @@ def fetch_website_summary(url):
     return text_blocks[-1].text.strip()
 
 
-def ask_questions():
+ANALYZE_PROMPT_TEMPLATE = """A business owner described their business for a Google Ads campaign:
+
+"{description}"
+
+Pull out what they already told us. Use null for anything not stated -- never guess.
+Respond with ONLY valid JSON in this exact shape, no other text:
+{{"business_type": "...", "product": "...", "ideal_customer": "...", "geography": "...", "goal": "...", "differentiation": "...", "budget_pkr": null}}
+Use a plain number for budget_pkr (monthly, in Pakistani rupees) only if a budget was given.
+"""
+
+
+def parse_budget(text):
+    """Turn answers like '30000', '30,000', 'Rs 30k' or '1.5 lakh' into a whole number, or None."""
+    if not text:
+        return None
+    t = text.lower().replace(",", "")
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(k|lakh|lac|m)?", t)
+    if not match:
+        return None
+    value = float(match.group(1))
+    value *= {"k": 1_000, "lakh": 100_000, "lac": 100_000, "m": 1_000_000}.get(match.group(2), 1)
+    return int(value) if value > 0 else None
+
+
+def name_from_url(url):
+    """Business name guess from a website address: 'https://www.sucoy-hvac.com/x' -> 'Sucoy Hvac'."""
+    host = re.sub(r"^[a-z]+://", "", url.strip().lower()).split("/")[0]
+    host = re.sub(r"^www\.", "", host)
+    label = host.split(".")[0]
+    return re.sub(r"[-_]+", " ", label).title() or "Business"
+
+
+BUDGET_PROMPT_TEMPLATE = """A business will run a Google Ads Search campaign in Pakistan.
+
+Business summary (from its website): {summary}
+Target locations ({num_locations}): {locations}
+
+Work out the business's niche, then recommend three MONTHLY ad budgets in Pakistani rupees (PKR): Starter, Recommended and Aggressive. Base them on typical cost-per-click and competition for this niche in Pakistan, and on how many locations are targeted (more locations need more budget). Starter must be enough to get a meaningful number of clicks, not a token amount. Give a one-sentence reason for each.
+
+Respond with ONLY valid JSON in this exact shape, no other text:
+{{"niche": "...", "options": [{{"label": "Starter", "monthly_pkr": 0, "reason": "..."}}, {{"label": "Recommended", "monthly_pkr": 0, "reason": "..."}}, {{"label": "Aggressive", "monthly_pkr": 0, "reason": "..."}}]}}
+"""
+
+
+def fallback_budget_options(num_locations):
+    """Plain per-location tiers, used only when the AI recommendation is unavailable."""
+    n = max(1, num_locations)
+    return [
+        {"label": "Starter", "monthly_pkr": 15000 * n, "reason": "Enough to test the campaign."},
+        {"label": "Recommended", "monthly_pkr": 30000 * n, "reason": "A steady budget for most small businesses."},
+        {"label": "Aggressive", "monthly_pkr": 60000 * n, "reason": "For fast growth and more competitive niches."},
+    ]
+
+
+def recommend_budgets(site_summary, locations):
+    """Suggest three monthly budgets (PKR) for the business's niche and number of locations.
+    Returns {"niche": str, "options": [{"label", "monthly_pkr", "reason"}]}; never raises."""
+    fallback = {"niche": "your business", "options": fallback_budget_options(len(locations))}
+    try:
+        client = require_api_key()
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=600,
+            messages=[{"role": "user", "content": BUDGET_PROMPT_TEMPLATE.format(
+                summary=site_summary, locations=", ".join(locations), num_locations=len(locations),
+            )}],
+        )
+        text_block = next(b for b in response.content if b.type == "text")
+        data = parse_claude_json(text_block)
+        options = []
+        for o in data.get("options", [])[:3]:
+            amount = int(round(float(o["monthly_pkr"]) / 500.0) * 500)
+            if amount <= 0:
+                raise ValueError("non-positive budget")
+            options.append({"label": str(o["label"]), "monthly_pkr": amount, "reason": str(o.get("reason", ""))})
+        if len(options) != 3 or [o["monthly_pkr"] for o in options] != sorted(o["monthly_pkr"] for o in options):
+            raise ValueError("unusable budget options")
+        return {"niche": str(data.get("niche") or "your business"), "options": options}
+    except (*AGENT_FAILURE_EXCEPTIONS, StopIteration, KeyError, TypeError):
+        return fallback
+
+
+def analyze_description(description):
+    """Ask Claude which intake details the owner's description already contains.
+    Returns a dict with the profile keys (None where unknown), or None on failure
+    so callers can fall back to the fixed question list."""
+    try:
+        client = require_api_key()
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=400,
+            messages=[{"role": "user", "content": ANALYZE_PROMPT_TEMPLATE.format(description=description)}],
+        )
+        text_block = next(b for b in response.content if b.type == "text")
+        data = parse_claude_json(text_block)
+    except (*AGENT_FAILURE_EXCEPTIONS, StopIteration) as e:
+        print(f"Smart intake skipped: {describe_agent_error(e) if isinstance(e, AGENT_FAILURE_EXCEPTIONS) else e}")
+        return None
+
+    keys = ["business_type", "product", "ideal_customer", "geography", "goal", "differentiation", "budget_pkr"]
+    profile = {k: (data.get(k) or None) for k in keys}
+    if profile["budget_pkr"] is not None:
+        profile["budget_pkr"] = parse_budget(str(profile["budget_pkr"]))
+    return profile
+
+
+def ask_questions(known=None):
+    """Ask only for the details we don't have yet. `known` maps question keys to values."""
+    known = known or {}
+    missing = [(k, q) for k, q in QUESTIONS if not known.get(k)]
+    answers = dict(known)
+    if not missing:
+        return answers
+
     print()
     print("A few quick questions before we start (press Enter to skip any):")
-    answers = {}
-    for key, question in QUESTIONS:
-        answers[key] = input(f"  {question} ").strip()
+    for key, question in missing:
+        while True:
+            answer = input(f"  {question} ").strip()
+            if key == "budget" and answer and parse_budget(answer) is None:
+                print("    Please enter the budget as a number, e.g. 30000 (or press Enter to skip).")
+                continue
+            break
+        answers[key] = answer
     return answers
+
+
+def save_profile(description, answers, website_url=None):
+    """Write the structured intake details to output/business_profile.json."""
+    profile = {
+        "description": description.strip(),
+        "website": website_url or None,
+        "product": answers.get("product") or None,
+        "ideal_customer": answers.get("ideal_customer") or None,
+        "geography": answers.get("geography") or None,
+        "monthly_budget_pkr": parse_budget(str(answers.get("budget") or "")),
+        "goal": answers.get("goal") or None,
+        "differentiation": answers.get("differentiation") or None,
+    }
+    os.makedirs("output", exist_ok=True)
+    with open(PROFILE_PATH, "w", encoding="utf-8") as f:
+        json.dump(profile, f, indent=2)
+    return profile
+
 
 
 def build_business_description(description, answers, website_summary):
@@ -122,7 +262,16 @@ def collect_business_context():
         if website_summary:
             print("Got it.")
 
-    answers = ask_questions()
+    # Skip questions the description already answers; fall back to all six if the AI step fails.
+    known = {}
+    profile = analyze_description(description)
+    if profile:
+        known = {k: profile.get(k) for k in ("product", "ideal_customer", "geography", "goal", "differentiation")}
+        if profile.get("budget_pkr"):
+            known["budget"] = str(profile["budget_pkr"])
+
+    answers = ask_questions(known)
+    save_profile(description, answers, website_url)
 
     return build_business_description(description, answers, website_summary)
 

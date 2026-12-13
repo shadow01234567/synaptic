@@ -23,6 +23,8 @@ import os
 import time
 import re
 import sys
+import urllib.parse
+import urllib.request
 
 from google.ads.googleads.client import GoogleAdsClient
 
@@ -57,7 +59,81 @@ def assign_match_type(keyword):
     return ["EXACT", "PHRASE", "BROAD"][hash_range(keyword, 0, 2)]
 
 
-def build_campaign_plan(business_description, ad_copy, negative_keywords=None, monthly_budget=None, website_url=None):
+GEOCODE_URL = "https://nominatim.openstreetmap.org/search"
+MAX_RADIUS_KM = 500   # Google Ads proximity targeting limit for kilometres
+
+
+def describe_targeting(targeting):
+    """One readable line for the plan and for the other agents, e.g. 'within 15 km of Gulshan, Karachi'."""
+    if not targeting or not targeting.get("locations"):
+        return TARGET_LOCATION
+    places = ", ".join(targeting["locations"])
+    if targeting.get("mode") == "radius":
+        return f"within {targeting['radius_km']} km of {places}"
+    return places
+
+
+def geocode_place(name):
+    """Latitude/longitude for a place in Pakistan, from OpenStreetMap's free search. None if not found."""
+    query = urllib.parse.urlencode({"q": name, "format": "json", "limit": 1, "countrycodes": "pk"})
+    request = urllib.request.Request(f"{GEOCODE_URL}?{query}", headers={"User-Agent": "SynapticAds/1.0"})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        results = json.load(response)
+    if not results:
+        return None
+    return float(results[0]["lat"]), float(results[0]["lon"])
+
+
+def build_location_operations(client, campaign_resource_name, targeting):
+    """Campaign criteria for the chosen locations. Falls back to all of Pakistan
+    when nothing can be resolved, so a push never ends up with no location at all."""
+    ops = []
+    locations = (targeting or {}).get("locations") or []
+
+    if locations and targeting.get("mode") == "radius":
+        radius = max(1, min(int(targeting.get("radius_km") or 10), MAX_RADIUS_KM))
+        for place in locations:
+            point = geocode_place(place)
+            if not point:
+                print(f"Could not find '{place}' on the map -- skipped.")
+                continue
+            op = client.get_type("CampaignCriterionOperation")
+            op.create.campaign = campaign_resource_name
+            op.create.proximity.geo_point.latitude_in_micro_degrees = int(point[0] * 1_000_000)
+            op.create.proximity.geo_point.longitude_in_micro_degrees = int(point[1] * 1_000_000)
+            op.create.proximity.radius = radius
+            op.create.proximity.radius_units = client.enums.ProximityRadiusUnitsEnum.KILOMETERS
+            ops.append(op)
+
+    elif locations:
+        geo_service = client.get_service("GeoTargetConstantService")
+        request = client.get_type("SuggestGeoTargetConstantsRequest")
+        request.locale = "en"
+        request.country_code = "PK"
+        request.location_names.names.extend(locations)
+        # Google returns many matches per name (districts, neighbourhoods, ...); keep
+        # one per name, preferring an actual City.
+        best = {}
+        for suggestion in geo_service.suggest_geo_target_constants(request=request).geo_target_constant_suggestions:
+            name = suggestion.search_term.lower()
+            is_city = suggestion.geo_target_constant.target_type == "City"
+            if name not in best or (is_city and not best[name][1]):
+                best[name] = (suggestion.geo_target_constant.resource_name, is_city)
+        for resource, _ in best.values():
+            op = client.get_type("CampaignCriterionOperation")
+            op.create.campaign = campaign_resource_name
+            op.create.location.geo_target_constant = resource
+            ops.append(op)
+
+    if not ops:
+        op = client.get_type("CampaignCriterionOperation")
+        op.create.campaign = campaign_resource_name
+        op.create.location.geo_target_constant = GEO_TARGET_CONSTANT
+        ops.append(op)
+    return ops
+
+
+def build_campaign_plan(business_description, ad_copy, negative_keywords=None, monthly_budget=None, website_url=None, targeting=None):
     business_name = extract_business_name(business_description)
 
     if monthly_budget:
@@ -87,7 +163,8 @@ def build_campaign_plan(business_description, ad_copy, negative_keywords=None, m
         "daily_budget_pkr": daily_budget,
         "monthly_budget_pkr": monthly_budget or daily_budget * 30,
         "bidding_strategy": "MAXIMIZE_CLICKS",
-        "target_location": TARGET_LOCATION,
+        "target_location": describe_targeting(targeting),
+        "targeting": targeting or {"mode": "cities", "locations": [], "radius_km": None},
         "target_language": TARGET_LANGUAGE,
         "website_url": (website_url or "").strip(),
         "negative_keywords": negative_keywords or [],
@@ -161,13 +238,11 @@ def push_campaign_real(plan, customer_id=None):
 
     # 3. Campaign-level targeting (location + language) and negative keywords.
     criterion_service = client.get_service("CampaignCriterionService")
-    location_op = client.get_type("CampaignCriterionOperation")
-    location_op.create.campaign = campaign_resource_name
-    location_op.create.location.geo_target_constant = GEO_TARGET_CONSTANT
+    location_ops = build_location_operations(client, campaign_resource_name, plan.get("targeting"))
     language_op = client.get_type("CampaignCriterionOperation")
     language_op.create.campaign = campaign_resource_name
     language_op.create.language.language_constant = LANGUAGE_CONSTANT
-    criterion_ops = [location_op, language_op]
+    criterion_ops = [*location_ops, language_op]
 
     for neg in plan.get("negative_keywords", []):
         neg_op = client.get_type("CampaignCriterionOperation")
@@ -233,7 +308,7 @@ def push_campaign_real(plan, customer_id=None):
     return created
 
 
-def run(business_description, push_live=False, monthly_budget=None, website_url=None, customer_id=None):
+def run(business_description, push_live=False, monthly_budget=None, website_url=None, customer_id=None, targeting=None):
     ad_copy = load_json(AD_COPY_INPUT_PATH)
 
     try:
@@ -242,7 +317,7 @@ def run(business_description, push_live=False, monthly_budget=None, website_url=
         negative_keywords = []
         print("No negative_keywords.json found -- run negative_keyword_agent.py first for a fuller plan. Continuing without it.")
 
-    plan = build_campaign_plan(business_description, ad_copy, negative_keywords, monthly_budget, website_url)
+    plan = build_campaign_plan(business_description, ad_copy, negative_keywords, monthly_budget, website_url, targeting)
 
     os.makedirs("output", exist_ok=True)
     with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
